@@ -28,7 +28,7 @@ jobs:
       - name: Install QEMU static binaries for Podman
         run: |
           sudo apt-get update
-          sudo apt-get install -y qemu-user-static binfmt-support
+          sudo apt-get install -y qemu-user binfmt-support
       - name: Install Go
         uses: actions/setup-go@v7
         with:
