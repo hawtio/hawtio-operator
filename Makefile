@@ -280,7 +280,7 @@ endif
 DEFAULT_CHANNEL ?= $(shell echo "v$(word 1,$(subst ., ,$(lastword $(OPERATOR_VERSION))))")
 CHANNELS ?= $(DEFAULT_CHANNEL),latest
 PACKAGE := hawtio-operator
-MANIFESTS := bundle
+BUNDLE := bundle
 MANIFESTS := $(BUNDLE)/manifests
 DEPLOY := deploy
 CSV_VERSION ?= $(OPERATOR_VERSION)
@@ -623,19 +623,23 @@ endif
 
 #---
 #
-#@ uninstall
+#@ edit-perms
 #
-#== Removes the operator from the cluster
+#== Extends the admin and edit roles to include Hawtio CR permissions
 #
-#=== (must be granted the privileges by the Cluster-Admin)
+#=== Calls check-admin
 #
 #* PARAMETERS:
-#** CLUSTER_TYPE:  Set the cluster type to install on
-#**                    [ openshift | kubernetes ]
-#** NAMESPACE:     Set the namespace for the resources
-#** DEBUG:         Print the resources to be applied instead of applying them [true|false]
+#** DEBUG:     Print the resources to be applied instead of applying them [true|false]
 #
 #---
+edit-perms: kubectl kustomize check-admin
+ifeq ($(DEBUG), false)
+	$(KUSTOMIZE) build $(KOPTIONS) $(INSTALL_ROOT)/edit-perms | kubectl apply -f -
+else
+	$(KUSTOMIZE) build $(KOPTIONS) $(INSTALL_ROOT)/edit-perms
+endif
+
 UNINSTALLS = .uninstall-app .uninstall-operator/$(CLUSTER_TYPE) .uninstall-setup/$(CLUSTER_TYPE)
 
 $(UNINSTALLS): kubectl kustomize
