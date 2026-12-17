@@ -9,6 +9,8 @@ webhooks:
     admissionReviewVersions: ["v1"]
     sideEffects: None
     timeoutSeconds: 10
+    # Should be Fail by default but make explicit
+    failurePolicy: "Fail"
     clientConfig:
       service:
         name: hawtio-operator-webhook-service
@@ -17,7 +19,9 @@ webhooks:
         path: "/hawtio-guard"
     rules:
       - apiGroups: ["hawt.io"]
-        apiVersions: ["v2"]
+        apiVersions: ["*"]
         operations: ["CREATE", "UPDATE"]
         resources: ["hawtios"]
         scope: "Namespaced"
+        # Should be Equivalent by default but make explicit
+        matchPolicy: "Equivalent"
