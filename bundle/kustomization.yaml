@@ -1,13 +1,13 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
+# No aggregation rules included in operator bundle as per OLM policy of least privilege
 resources:
 - ../deploy/crs
 - ../deploy/crd
 - ../deploy/init
 - ../deploy/setup/base/cluster_role.yaml
 - ../deploy/setup/base/cluster_role_binding.yaml
-- ../deploy/setup/base/hawtio-aggregation-rules.yaml
 - ../deploy/operator/base/operator.yaml
 - ../deploy/operator/openshift/webhook-service.yaml
 - ../deploy/operator/openshift/webhook.yaml

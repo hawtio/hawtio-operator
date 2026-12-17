@@ -99,7 +99,7 @@ metadata:
     categories: Integration & Delivery
     certified: "false"
     containerImage: quay.io/hawtio/operator:2.1.0
-    createdAt: "2026-09-10T14:00:51Z"
+    createdAt: "2026-12-17T22:11:28Z"
     description: Hawtio eases the discovery and management of Java applications deployed
       on OpenShift.
     olm.skipRange: '>=1.0.0 <2.0.1'
@@ -197,6 +197,15 @@ spec:
           - patch
           - update
           - watch
+        - apiGroups:
+          - ""
+          - events.k8s.io
+          resources:
+          - events
+          verbs:
+          - create
+          - patch
+          - update
         - apiGroups:
           - apps
           resources:
@@ -346,6 +355,10 @@ spec:
                   requests:
                     cpu: 250m
                     memory: 100Mi
+                volumeMounts:
+                - mountPath: /tmp/k8s-webhook-server/serving-certs
+                  name: webhook-certs
+                  readOnly: true
               serviceAccountName: hawtio-operator
               volumes:
               - name: webhook-certs
@@ -384,12 +397,14 @@ spec:
     - v1
     containerPort: 443
     deploymentName: hawtio-operator
+    failurePolicy: Fail
     generateName: mutate.hawtio.io
+    matchPolicy: Equivalent
     rules:
     - apiGroups:
       - hawt.io
       apiVersions:
-      - v2
+      - '*'
       operations:
       - CREATE
       - UPDATE
