@@ -8,7 +8,6 @@ import (
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 
 	routev1 "github.com/openshift/api/route/v1"
-	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 
@@ -99,33 +98,6 @@ func (r *ReconcileHawtio) reconcileService(ctx context.Context, hawtio *hawtiov2
 	return opResult, nil
 }
 
-//
-// Does the owner of the CR have access to the route/custom-host sub-resource
-// Returns:
-// - ErrNoModifiedByAnnotation sentinal error if no annotation is present in legacy CR
-// - Error if user does not have adequate permissions to customise the route host name
-// - nil if the route host name is not being customised
-// - nil if the user has permission to customise the route host name
-//
-func (r *ReconcileHawtio) validateRoutePermissions(ctx context.Context, hawtio *hawtiov2.Hawtio) error {
-	if hawtio.Spec.RouteHostName == "" {
-		// Custom Route is not required so SAR not necessary
-		return nil
-	}
-	r.logger.V(util.DebugLogLevel).Info("Validating User Permissions for custom Route Host Name")
-
-	// Does the user have the privilege to create a custom-host in a route
-	resourceAttr := &authorizationv1.ResourceAttributes{
-		Namespace:   hawtio.Namespace,
-		Verb:        "create",
-		Group:       "route.openshift.io",
-		Resource:    "routes",
-		Subresource: "custom-host",
-	}
-
-	return r.validateResourceAccess(ctx, hawtio, resourceAttr)
-}
-
 func (r *ReconcileHawtio) reconcileRoute(ctx context.Context, hawtio *hawtiov2.Hawtio, deploymentConfig cfg.DeploymentConfiguration) (*routev1.Route, controllerutil.OperationResult, error) {
 	// Only create a route if confirmed as Openshift and supports routes
 	if !r.apiSpec.IsOpenShift4 || !r.apiSpec.Routes {
@@ -147,34 +119,7 @@ func (r *ReconcileHawtio) reconcileRoute(ctx context.Context, hawtio *hawtiov2.H
 	}
 
 	//
-	// Validate the user permissions for the route to see
-	// if ok to continue with reconciling the route
-	//
-	err = r.validateRoutePermissions(ctx, hawtio)
-	if err != nil {
-		//
-		// If a legacy CR, ie. already installed but no owner annotation,
-		// with an active custom route, log a warning & let it survive
-		//
-		if _, ok := err.(*ErrNoModifiedByAnnotation); ok && routeExists {
-			r.logger.Error(err, "Legacy Hawtio CR detected with active custom route but missing 'modified-by' annotation. Allowing existing route to remain but CR should be edited and saved to allow the webhook to add a modified-by annotation.",
-				"name", hawtio.Name,
-				"namespace", hawtio.Namespace,
-			)
-			// Skip the rest of creation/update logic to guarantee nothing is broken,
-			// returning the existing route unaltered.
-			return existingRoute, controllerutil.OperationResultNone, nil
-		}
-
-		//
-		// For a NEW CR with no annotation or real SAR failures, fail fast
-		//
-		return nil, controllerutil.OperationResultNone, err
-	}
-
-	//
-	// Validation of the route permissions produced no error
-	// and a route already exists
+	// Route already exists
 	//
 	if routeExists {
 		// A route was found. Now, apply the special condition check.

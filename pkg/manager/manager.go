@@ -34,6 +34,7 @@ import (
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
 
 	"github.com/google/go-containerregistry/pkg/v1/remote"
@@ -157,6 +158,7 @@ type mgrConfig struct {
 	scheme                  *runtime.Scheme
 	clientTools             *clients.ClientTools
 	metrics                 metricserver.Options
+	webhookServer           webhook.Server
 	certificateExpiryPeriod time.Duration
 	updatePollingInterval   time.Duration
 	registryTransport       http.RoundTripper
@@ -247,6 +249,13 @@ func WithMetrics(metrics metricserver.Options) MgrOption {
 	}
 }
 
+// WithWebhookServer allows a custom webhook server to be defined
+func WithWebhookServer(server webhook.Server) MgrOption {
+	return func(c *mgrConfig) {
+		c.webhookServer = server
+	}
+}
+
 // WithRegistryTransport allows an external transport for accessing a registry
 func WithRegistryTransport(transport http.RoundTripper) MgrOption {
 	return func(c *mgrConfig) {
@@ -330,6 +339,7 @@ func New(mgrOptions ...MgrOption) (manager.Manager, error) {
 		Cache:                   cacheOptions,
 		LeaderElectionNamespace: mc.operatorPodNS,
 		Metrics:                 mc.metrics,
+		WebhookServer:           mc.webhookServer,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("unable to construct manager: %w", err)
@@ -338,14 +348,24 @@ func New(mgrOptions ...MgrOption) (manager.Manager, error) {
 	// Register custom endpoint onto manager's webhook server
 	// Only for OpenShift for now due to HTTPS requirements
 	// TODO consider for Kubernetes if ever required
-	if apiSpec.IsOpenShift4 && os.Getenv(util.HawtioUnderTestEnvVar) != "true" {
+	if apiSpec.IsOpenShift4 {
+
+		// Determine the identity of this operator to pass to the webhook
+		operatorID, err := hawtiowebhook.ResolveOperatorIdentity(ctx, mc.clientTools.ApiClient)
+		if err != nil {
+			return nil, fmt.Errorf("unable to resolve operator identity for webhook: %w", err)
+		}
+
 		// Create native admission decoder using the manager's runtime scheme
 		decoder := admission.NewDecoder(mgr.GetScheme())
 
 		// Instantiate the mutator webhook and hook up the decoder
-		mutatorHandler := &hawtiowebhook.HawtioGuard{}
-		mutatorHandler.InjectDecoder(decoder)
+		mutatorHandler, err := hawtiowebhook.NewHawtioGuard(operatorID, mc.clientTools.ApiClient)
+		if err != nil {
+			return nil, err
+		}
 
+		mutatorHandler.InjectDecoder(decoder)
 		mgr.GetWebhookServer().Register("/hawtio-guard", &admission.Webhook{
 			Handler: mutatorHandler,
 		})

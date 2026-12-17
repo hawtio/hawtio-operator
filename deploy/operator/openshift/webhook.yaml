@@ -11,6 +11,8 @@ webhooks:
     timeoutSeconds: 10
     # Should be Fail by default but make explicit
     failurePolicy: "Fail"
+    # Should be Equivalent by default but make explicit
+    matchPolicy: "Equivalent"
     clientConfig:
       service:
         name: hawtio-operator-webhook-service
@@ -23,5 +25,3 @@ webhooks:
         operations: ["CREATE", "UPDATE"]
         resources: ["hawtios"]
         scope: "Namespaced"
-        # Should be Equivalent by default but make explicit
-        matchPolicy: "Equivalent"
