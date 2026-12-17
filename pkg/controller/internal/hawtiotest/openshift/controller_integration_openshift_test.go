@@ -18,15 +18,19 @@ import (
 
 	configv1 "github.com/openshift/api/config/v1"
 	routev1 "github.com/openshift/api/route/v1"
+	authenticationv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
+	rbacv1 "k8s.io/api/rbac/v1"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	"github.com/hawtio/hawtio-operator/pkg/capabilities"
 	configclient "github.com/openshift/client-go/config/clientset/versioned"
 	kclient "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 
 	hawtiov2 "github.com/hawtio/hawtio-operator/pkg/apis/hawtio/v2"
 
@@ -337,30 +341,6 @@ var _ = Describe("Testing the Hawtio Controller", Ordered, func() {
 			}, "5s", "1s").Should(Succeed())
 		})
 
-		It("Should fail fast and refuse creation for a new/invalid Hawtio CR with no modified-by annotation but requesting a custom route", func() {
-			hawtioKey := types.NamespacedName{Name: "new-invalid-custom-route", Namespace: hawtiotest.HawtioNamespace}
-
-			By("Creating a brand new Hawtio CR requesting a custom route host but missing required audit metadata")
-			hawtio := &hawtiov2.Hawtio{
-				ObjectMeta: metav1.ObjectMeta{
-					Name:      hawtioKey.Name,
-					Namespace: hawtioKey.Namespace,
-					// Missing 'hawtio.io/last-modified-by' annotation completely
-				},
-				Spec: hawtiov2.HawtioSpec{
-					Type:          hawtiov2.NamespaceHawtioDeploymentType,
-					RouteHostName: "malicious-host.apps-crc.testing",
-				},
-			}
-			Expect(testTools.K8sClient.Create(mgrState.Ctx, hawtio)).To(Succeed())
-
-			By("Verifying that the Route is safely blocked and never physically instantiated in the cluster")
-			Consistently(func(g Gomega) {
-				err := testTools.K8sClient.Get(mgrState.Ctx, hawtioKey, &routev1.Route{})
-				g.Expect(kerrors.IsNotFound(err)).To(BeTrue())
-			}, "5s", "1s").Should(Succeed())
-		})
-
 		Context("targetting the Image Updater", func() {
 			It("Dynamically updating Deployment images when the background poller detects new digests", func() {
 				hawtiotest.PerformCommonUpdaterTest(testTools, mgrState, "OpenShift")
@@ -379,7 +359,7 @@ var _ = Describe("Testing the Hawtio Controller", Ordered, func() {
 
 			It("Should verify master and slave certificate metadata and structure", func() {
 				By("Creating Hawtio CR")
-				hawtio := hawtiotest.CreateBasicHawtioCR(mgrState.Ctx, testTools, "cert-test", hawtiotest.HawtioNamespace)
+				hawtio := hawtiotest.CreateBasicHawtioCR(mgrState.Ctx, testTools.K8sClient, "cert-test", hawtiotest.HawtioNamespace)
 
 				masterSecret := &corev1.Secret{}
 				masterKey := types.NamespacedName{
@@ -448,9 +428,9 @@ var _ = Describe("Testing the Hawtio Controller", Ordered, func() {
 
 			It("Should handle multiple CRs sharing the same master certificate", func() {
 				By("Creating multiple Hawtio CRs")
-				cr1 := hawtiotest.CreateBasicHawtioCR(mgrState.Ctx, testTools, "multi-cert-1", hawtiotest.HawtioNamespace)
-				cr2 := hawtiotest.CreateBasicHawtioCR(mgrState.Ctx, testTools, "multi-cert-2", hawtiotest.HawtioNamespace)
-				cr3 := hawtiotest.CreateBasicHawtioCR(mgrState.Ctx, testTools, "multi-cert-3", hawtiotest.HawtioNamespace)
+				cr1 := hawtiotest.CreateBasicHawtioCR(mgrState.Ctx, testTools.K8sClient, "multi-cert-1", hawtiotest.HawtioNamespace)
+				cr2 := hawtiotest.CreateBasicHawtioCR(mgrState.Ctx, testTools.K8sClient, "multi-cert-2", hawtiotest.HawtioNamespace)
+				cr3 := hawtiotest.CreateBasicHawtioCR(mgrState.Ctx, testTools.K8sClient, "multi-cert-3", hawtiotest.HawtioNamespace)
 
 				DeferCleanup(func() {
 					By("Cleaning up additional test CRs")
@@ -511,7 +491,7 @@ var _ = Describe("Testing the Hawtio Controller", Ordered, func() {
 				CRName := "cert-rotation-test"
 
 				By("Creating a basic Hawtio CR")
-				hawtio := hawtiotest.CreateBasicHawtioCR(mgrState.Ctx, testTools, CRName, hawtiotest.HawtioNamespace)
+				hawtio := hawtiotest.CreateBasicHawtioCR(mgrState.Ctx, testTools.K8sClient, CRName, hawtiotest.HawtioNamespace)
 
 				masterSecretKey := types.NamespacedName{
 					Name:      masterProxyingSecretName,
@@ -614,6 +594,263 @@ var _ = Describe("Testing the Hawtio Controller", Ordered, func() {
 				}, hawtiotest.Timeout, hawtiotest.Interval).Should(Succeed())
 			})
 		})
+
+		Context("Webhook Annotation Handling", func() {
+			It("Should check user permission to create minimum CR against webhook", func() {
+				By("Creating a new minimum Hawtio CR")
+				hawtio := hawtiotest.CreateBasicHawtioCR(testTools.Ctx, bobClient, hawtiotest.HawtioName, hawtiotest.HawtioNamespace)
+				DeferCleanup(func() {
+					Expect(client.IgnoreNotFound(testTools.K8sClient.Delete(testTools.Ctx, hawtio))).To(Succeed())
+				})
+
+				By("Checking the Hawtio Phase has reached Initialized")
+				Eventually(func() hawtiov2.HawtioPhase {
+					fetched := &hawtiov2.Hawtio{}
+					lookupKey := hawtiotest.LookupKey(hawtio)
+					err := testTools.K8sClient.Get(testTools.Ctx, lookupKey, fetched)
+					if err != nil {
+						return "" // Keep trying if Get fails
+					}
+
+					return fetched.Status.Phase
+				}, hawtiotest.Timeout, hawtiotest.Interval).Should(Equal(hawtiov2.HawtioPhaseInitialized))
+
+				By("Checking the modified-by annotation is set correctly")
+				Eventually(func() string {
+					fetched := &hawtiov2.Hawtio{}
+					lookupKey := hawtiotest.LookupKey(hawtio)
+					err := testTools.K8sClient.Get(testTools.Ctx, lookupKey, fetched)
+					if err != nil {
+						return "" // Keep trying if Get fails
+					}
+
+					annotations := fetched.Annotations
+					if len(annotations) == 0 {
+						return "" // Annotation not yet set
+					}
+
+					return annotations["hawtio.io/last-modified-by"]
+				}, hawtiotest.Timeout, hawtiotest.Interval).Should(Equal(bobUser))
+			})
+
+			It("Should check user permission to create custom-host CR against webhook (bob not authorized)", func() {
+				By("Creating a new Hawtio CR with custom host property")
+				hawtio := &hawtiov2.Hawtio{
+					ObjectMeta: metav1.ObjectMeta{
+						Name:      hawtiotest.HawtioName,
+						Namespace: hawtiotest.HawtioNamespace,
+					},
+					Spec: hawtiov2.HawtioSpec{
+						Type:          hawtiov2.NamespaceHawtioDeploymentType,
+						Version:       "latest",
+						RouteHostName: "evil.com",
+					},
+				}
+
+				// User bob not authorized to set RouteHostName
+				err := bobClient.Create(testTools.Ctx, hawtio)
+				Expect(kerrors.IsForbidden(err)).To(BeTrue(), "expected Forbidden error, got: %v", err)
+				Expect(err.Error()).To(ContainSubstring("HawtioGuard"))
+
+				// Confirm the CR was not persisted to etcd.
+				fetched := &hawtiov2.Hawtio{}
+				getErr := testTools.K8sClient.Get(testTools.Ctx, types.NamespacedName{
+					Name:      hawtio.Name,
+					Namespace: hawtio.Namespace,
+				}, fetched)
+				Expect(kerrors.IsNotFound(getErr)).To(BeTrue(), "expected CR not to exist, got: %v", getErr)
+			})
+
+			It("Should fail to update an existing CR with a custom hostname (bob not authorized)", func() {
+				By("Creating a new minimum Hawtio CR")
+				hawtio := hawtiotest.CreateBasicHawtioCR(testTools.Ctx, bobClient, hawtiotest.HawtioName, hawtiotest.HawtioNamespace)
+				DeferCleanup(func() {
+					Expect(client.IgnoreNotFound(testTools.K8sClient.Delete(testTools.Ctx, hawtio))).To(Succeed())
+				})
+
+				fetched := &hawtiov2.Hawtio{}
+				lookupKey := hawtiotest.LookupKey(hawtio)
+				Expect(testTools.K8sClient.Get(testTools.Ctx, lookupKey, fetched)).To(Succeed())
+				Expect(fetched.Annotations["hawtio.io/last-modified-by"]).To(Equal(bobUser))
+
+				// Update the CR by adding a RouteHostName
+				err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+					if getErr := testTools.K8sClient.Get(testTools.Ctx, lookupKey, fetched); getErr != nil {
+						return getErr
+					}
+
+					fetched.Spec.RouteHostName = "evil.com"
+					return bobClient.Update(testTools.Ctx, fetched)
+				})
+
+				Expect(kerrors.IsForbidden(err)).To(BeTrue(), "expected Forbidden error, got: %v", err)
+				Expect(err.Error()).To(ContainSubstring("HawtioGuard"))
+			})
+
+			Context("When the user has routes/custom-host permission", func() {
+
+				var (
+					userName    string
+					role        *rbacv1.Role
+					roleBinding *rbacv1.RoleBinding
+				)
+
+				BeforeEach(func() {
+					Expect(bobClient).NotTo(BeNil())
+
+					review := &authenticationv1.SelfSubjectReview{}
+					Expect(bobClient.Create(testTools.Ctx, review)).To(Succeed())
+					userName = review.Status.UserInfo.Username
+
+					role = &rbacv1.Role{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      "hawtio-custom-host-creator",
+							Namespace: hawtiotest.HawtioNamespace,
+						},
+						Rules: []rbacv1.PolicyRule{
+							{
+								APIGroups: []string{"route.openshift.io"},
+								Resources: []string{"routes/custom-host"},
+								Verbs:     []string{"create"},
+							},
+						},
+					}
+					Expect(testTools.K8sClient.Create(testTools.Ctx, role)).To(Succeed())
+
+					roleBinding = &rbacv1.RoleBinding{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      "bob-custom-host-creator",
+							Namespace: hawtiotest.HawtioNamespace,
+						},
+						Subjects: []rbacv1.Subject{
+							{
+								Kind:     "User",
+								Name:     userName,
+								APIGroup: "rbac.authorization.k8s.io",
+							},
+						},
+						RoleRef: rbacv1.RoleRef{
+							Kind:     "Role",
+							Name:     role.Name,
+							APIGroup: "rbac.authorization.k8s.io",
+						},
+					}
+					Expect(testTools.K8sClient.Create(testTools.Ctx, roleBinding)).To(Succeed())
+				})
+
+				AfterEach(func() {
+					if roleBinding != nil {
+						Expect(client.IgnoreNotFound(testTools.K8sClient.Delete(testTools.Ctx, roleBinding))).To(Succeed())
+					}
+					if role != nil {
+						Expect(client.IgnoreNotFound(testTools.K8sClient.Delete(testTools.Ctx, role))).To(Succeed())
+					}
+				})
+
+				It("Should check user permission to create custom-host CR against webhook (bob authorized)", func() {
+					By("Creating a new Hawtio CR with custom host property")
+					hawtio := &hawtiov2.Hawtio{
+						ObjectMeta: metav1.ObjectMeta{
+							Name:      hawtiotest.HawtioName,
+							Namespace: hawtiotest.HawtioNamespace,
+						},
+						Spec: hawtiov2.HawtioSpec{
+							Type:          hawtiov2.NamespaceHawtioDeploymentType,
+							Version:       "latest",
+							RouteHostName: "evil.com",
+						},
+					}
+
+					// User bob authorized to set RouteHostName
+					Expect(bobClient.Create(testTools.Ctx, hawtio)).To(Succeed())
+					DeferCleanup(func() {
+						Expect(client.IgnoreNotFound(testTools.K8sClient.Delete(testTools.Ctx, hawtio))).To(Succeed())
+					})
+
+					By("Checking the Hawtio Phase has reached Initialized")
+					Eventually(func() hawtiov2.HawtioPhase {
+						fetched := &hawtiov2.Hawtio{}
+						lookupKey := hawtiotest.LookupKey(hawtio)
+						err := testTools.K8sClient.Get(testTools.Ctx, lookupKey, fetched)
+						if err != nil {
+							return "" // Keep trying if Get fails
+						}
+
+						return fetched.Status.Phase
+					}, hawtiotest.Timeout, hawtiotest.Interval).Should(Equal(hawtiov2.HawtioPhaseInitialized))
+
+					By("Checking the modified-by annotation is set correctly")
+					Eventually(func() string {
+						fetched := &hawtiov2.Hawtio{}
+						lookupKey := hawtiotest.LookupKey(hawtio)
+						err := testTools.K8sClient.Get(testTools.Ctx, lookupKey, fetched)
+						if err != nil {
+							return "" // Keep trying if Get fails
+						}
+
+						annotations := fetched.Annotations
+						if len(annotations) == 0 {
+							return "" // Annotation not yet set
+						}
+
+						return annotations["hawtio.io/last-modified-by"]
+					}, hawtiotest.Timeout, hawtiotest.Interval).Should(Equal(bobUser))
+				})
+
+				It("Should update an existing CR with a custom hostname (bob authorized)", func() {
+					By("Creating a new minimum Hawtio CR")
+					hawtio := hawtiotest.CreateBasicHawtioCR(testTools.Ctx, bobClient, hawtiotest.HawtioName, hawtiotest.HawtioNamespace)
+					DeferCleanup(func() {
+						Expect(client.IgnoreNotFound(testTools.K8sClient.Delete(testTools.Ctx, hawtio))).To(Succeed())
+					})
+
+					fetched := &hawtiov2.Hawtio{}
+					lookupKey := hawtiotest.LookupKey(hawtio)
+					Expect(testTools.K8sClient.Get(testTools.Ctx, lookupKey, fetched)).To(Succeed())
+					Expect(fetched.Annotations["hawtio.io/last-modified-by"]).To(Equal(bobUser))
+
+					// Update the CR by adding a RouteHostName
+					err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+						if getErr := testTools.K8sClient.Get(testTools.Ctx, lookupKey, fetched); getErr != nil {
+							return getErr
+						}
+
+						fetched.Spec.RouteHostName = "evil.com"
+						return bobClient.Update(testTools.Ctx, fetched)
+					})
+					Expect(err).NotTo(HaveOccurred())
+
+					By("Checking the Hawtio Phase has reached Initialized")
+					Eventually(func() hawtiov2.HawtioPhase {
+						fetched := &hawtiov2.Hawtio{}
+						lookupKey := hawtiotest.LookupKey(hawtio)
+						err := testTools.K8sClient.Get(testTools.Ctx, lookupKey, fetched)
+						if err != nil {
+							return "" // Keep trying if Get fails
+						}
+
+						return fetched.Status.Phase
+					}, hawtiotest.Timeout, hawtiotest.Interval).Should(Equal(hawtiov2.HawtioPhaseInitialized))
+
+					By("Checking the modified-by annotation is set correctly")
+					Eventually(func() string {
+						fetched := &hawtiov2.Hawtio{}
+						lookupKey := hawtiotest.LookupKey(hawtio)
+						err := testTools.K8sClient.Get(testTools.Ctx, lookupKey, fetched)
+						if err != nil {
+							return "" // Keep trying if Get fails
+						}
+
+						annotations := fetched.Annotations
+						if len(annotations) == 0 {
+							return "" // Annotation not yet set
+						}
+
+						return annotations["hawtio.io/last-modified-by"]
+					}, hawtiotest.Timeout, hawtiotest.Interval).Should(Equal(bobUser))
+				})
+			})
+		})
 	})
 
 	Context("on OpenShift testing all namespaces watching", func() {
@@ -629,5 +866,4 @@ var _ = Describe("Testing the Hawtio Controller", Ordered, func() {
 		})
 
 	})
-
 })

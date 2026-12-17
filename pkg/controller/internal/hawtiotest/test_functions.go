@@ -5,12 +5,15 @@ package hawtiotest
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +28,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/manager"
 	metricserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"github.com/hawtio/hawtio-operator/pkg/clients"
 	hawtiomgr "github.com/hawtio/hawtio-operator/pkg/manager"
@@ -68,6 +72,7 @@ type TestTools struct {
 	Ctx             context.Context
 	Logger          logr.Logger
 	WatchNamespaces string
+	WebhookOptions  webhook.Options
 }
 
 type ManagerState struct {
@@ -299,21 +304,19 @@ func LookupKey(hawtio *hawtiov2.Hawtio) types.NamespacedName {
 }
 
 // CreateBasicHawtioCR is a lightweight helper for the cache tests
-func CreateBasicHawtioCR(ctx context.Context, testTools *TestTools, name, namespace string) *hawtiov2.Hawtio {
+func CreateBasicHawtioCR(ctx context.Context, k8sClient client.Client, name, namespace string) *hawtiov2.Hawtio {
 	hawtio := &hawtiov2.Hawtio{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      name,
 			Namespace: namespace,
-			Annotations: map[string]string{
-				"hawtio.io/last-modified-by": "user",
-			},
 		},
 		Spec: hawtiov2.HawtioSpec{
 			Type:    hawtiov2.NamespaceHawtioDeploymentType,
 			Version: "latest",
 		},
 	}
-	Expect(testTools.K8sClient.Create(ctx, hawtio)).Should(Succeed())
+
+	Expect(k8sClient.Create(ctx, hawtio)).Should(Succeed())
 	return hawtio
 }
 
@@ -435,6 +438,11 @@ func StartManager(testTools *TestTools, extraOpts ...hawtiomgr.MgrOption) *Manag
 		hawtiomgr.WithClientTools(testTools.ClientTools),
 		hawtiomgr.WithMetrics(metricsOptions),
 	}
+
+	if testTools.WebhookOptions.Port > 0 {
+		opts = append(opts, hawtiomgr.WithWebhookServer(webhook.NewServer(testTools.WebhookOptions)))
+	}
+
 	opts = append(opts, extraOpts...)
 	mgr, err := hawtiomgr.New(opts...)
 
@@ -452,6 +460,22 @@ func StartManager(testTools *TestTools, extraOpts ...hawtiomgr.MgrOption) *Manag
 	// informers (Hawtio, ConfigMap, etc.) are synced.
 	Expect(mgr.GetCache().WaitForCacheSync(ctx)).To(BeTrue())
 	By("Manager caches synced")
+
+	if testTools.WebhookOptions.Port > 0 {
+		By("Waiting for webhook server to accept TLS connections")
+		dialer := &net.Dialer{Timeout: time.Second}
+		addr := net.JoinHostPort(testTools.WebhookOptions.Host, strconv.Itoa(testTools.WebhookOptions.Port))
+
+		Eventually(func() error {
+			conn, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{
+				InsecureSkipVerify: true, // envtest signs with an ephemeral CA not in OS trust store
+			})
+			if err != nil {
+				return err
+			}
+			return conn.Close()
+		}, 10*time.Second, 100*time.Millisecond).Should(Succeed())
+	}
 
 	return &ManagerState{
 		Manager: mgr,
@@ -552,7 +576,7 @@ func PerformEmptyTypeHawtioCR(ctx context.Context, testTools *TestTools) {
 // PerformCommonResourceTest tests the reconciler checking the generated resources
 func PerformCommonResourceTest(ctx context.Context, testTools *TestTools) {
 	By("Creating a new Hawtio CR")
-	hawtio := CreateBasicHawtioCR(ctx, testTools, HawtioName, HawtioNamespace)
+	hawtio := CreateBasicHawtioCR(ctx, testTools.K8sClient, HawtioName, HawtioNamespace)
 
 	By("Checking the Hawtio Phase has reached Initialized")
 	Eventually(func() hawtiov2.HawtioPhase {
@@ -562,6 +586,7 @@ func PerformCommonResourceTest(ctx context.Context, testTools *TestTools) {
 		if err != nil {
 			return "" // Keep trying if Get fails
 		}
+
 		return fetched.Status.Phase
 	}, Timeout, Interval).Should(Equal(hawtiov2.HawtioPhaseInitialized))
 
@@ -622,7 +647,7 @@ func PerformIgnoreNamespaceTest(ctx context.Context, testTools *TestTools) {
 	By("Creating a namespace that will be ignored")
 	ignoredNS := "hawtio-ignored-ns"
 	createNamespaces(ctx, testTools, ignoredNS)
-	ignoredCR := CreateBasicHawtioCR(ctx, testTools, "hawtio-scoped-ignored", ignoredNS)
+	ignoredCR := CreateBasicHawtioCR(ctx, testTools.K8sClient, "hawtio-scoped-ignored", ignoredNS)
 	DeferCleanup(func() {
 		By("Deleting the Hawtio CR in ignored namespace")
 		PerformDeleteHawtioCR(testTools, ignoredCR.Name, ignoredNS)
@@ -644,12 +669,12 @@ func PerformWatchAllNamespacesTest(ctx context.Context, testTools *TestTools) {
 	By("Setting up test namespaces")
 	createNamespaces(ctx, testTools, otherNS1, otherNS2)
 
-	hawtioCR := CreateBasicHawtioCR(ctx, testTools, HawtioName, HawtioNamespace)
-	otherCR1 := CreateBasicHawtioCR(ctx, testTools, "hawtio-other-1", otherNS1)
+	hawtioCR := CreateBasicHawtioCR(ctx, testTools.K8sClient, HawtioName, HawtioNamespace)
+	otherCR1 := CreateBasicHawtioCR(ctx, testTools.K8sClient, "hawtio-other-1", otherNS1)
 	DeferCleanup(func() {
 		PerformDeleteHawtioCR(testTools, otherCR1.Name, otherNS1)
 	})
-	otherCR2 := CreateBasicHawtioCR(ctx, testTools, "hawtio-other-2", otherNS2)
+	otherCR2 := CreateBasicHawtioCR(ctx, testTools.K8sClient, "hawtio-other-2", otherNS2)
 	DeferCleanup(func() {
 		PerformDeleteHawtioCR(testTools, otherCR2.Name, otherNS2)
 	})
