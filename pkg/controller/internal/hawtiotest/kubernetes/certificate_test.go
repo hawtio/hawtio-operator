@@ -31,7 +31,7 @@ var _ = Describe("Kubernetes Certificate Rotation Tests", Ordered, func() {
 
 		It("Should verify serving certificate metadata, structural properties, and cryptographic constraints", func() {
 			By("Creating Hawtio CR with default settings")
-			hawtio := hawtiotest.CreateBasicHawtioCR(mgrState.Ctx, testTools, "k8s-cert-meta", hawtiotest.HawtioNamespace)
+			hawtio := hawtiotest.CreateBasicHawtioCR(mgrState.Ctx, testTools.K8sClient, "k8s-cert-meta", hawtiotest.HawtioNamespace)
 
 			servingSecret := &corev1.Secret{}
 			servingKey := types.NamespacedName{

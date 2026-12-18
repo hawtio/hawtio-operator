@@ -5,7 +5,6 @@ import (
 	"fmt"
 
 	appsv1 "k8s.io/api/apps/v1"
-	authorizationv1 "k8s.io/api/authorization/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -84,33 +83,4 @@ func (r *ReconcileHawtio) getHawtioOwner(ctx context.Context, hawtio *hawtiov2.H
 
 	r.logger.V(util.DebugLogLevel).Info("Hawtio CR auditing", "modified-by", user)
 	return user, nil
-}
-
-func (r *ReconcileHawtio) validateResourceAccess(ctx context.Context, hawtio *hawtiov2.Hawtio, resourceAttr *authorizationv1.ResourceAttributes) error {
-	r.logger.V(util.DebugLogLevel).Info("Validating Resource Access", "resource", util.ToJSONString(resourceAttr))
-
-	user, err := r.getHawtioOwner(ctx, hawtio)
-	if err != nil {
-		return err
-	}
-
-	sar := &authorizationv1.SubjectAccessReview{
-		Spec: authorizationv1.SubjectAccessReviewSpec{
-			ResourceAttributes: resourceAttr,
-			User:               user,
-		},
-	}
-
-	result, err := r.apiClient.AuthorizationV1().SubjectAccessReviews().Create(ctx, sar, metav1.CreateOptions{})
-	if err != nil {
-		return fmt.Errorf("authorization check failed: %w", err)
-	}
-
-	if !result.Status.Allowed {
-		return fmt.Errorf("user %s not authorized for custom hosts: %s", user, result.Status.Reason)
-	}
-
-	r.logger.V(util.DebugLogLevel).Info("User access to resource allowed", "user", user, "resource", util.ToJSONString(resourceAttr))
-
-	return nil
 }
