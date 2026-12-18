@@ -10,7 +10,6 @@ resources:
 - cluster_role_binding.yaml
 - operator_role.yaml
 - operator_role_binding.yaml
-- hawtio-aggregation-rules.yaml
 
 #
 # Patch to ensure the namespace of the signer-key role
