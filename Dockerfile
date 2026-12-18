@@ -1,4 +1,4 @@
-FROM golang:1.26.5-alpine3.23 AS builder
+FROM registry.redhat.io/rhel9/go-toolset:1.27 AS builder
 
 ARG HAWTIO_ONLINE_VERSION=latest
 ARG HAWTIO_ONLINE_IMAGE_NAME=quay.io/hawtio/online
@@ -14,8 +14,12 @@ ENV HAWTIO_OPERATOR_VERSION_FLAG="-X main.OperatorVersion=${HAWTIO_OPERATOR_VERS
 
 ENV GOLDFLAGS="${IMAGE_VERSION_FLAG} ${IMAGE_REPOSITORY_FLAG} ${GATEWAY_IMAGE_VERSION_FLAG} ${GATEWAY_IMAGE_REPOSITORY_FLAG} ${HAWTIO_OPERATOR_VERSION_FLAG}"
 
-RUN apk update
-RUN apk add git make
+USER root
+
+#
+# Install tools for building
+#
+RUN dnf --disableplugin=subscription-manager install -y make && dnf clean all
 
 WORKDIR /hawtio-operator
 
@@ -23,9 +27,32 @@ COPY . .
 
 RUN GOLDFLAGS=${GOLDFLAGS} CI_BUILD=true make build
 
-FROM alpine:3.23
+FROM registry.redhat.io/ubi9-minimal:latest
 
-USER nobody
+#
+# Perform an upgrade of all packages to ensure
+# any outstanding packages are updates from the
+# base images.
+# Then step in and remove any extra stuff not
+# needed by the container, eg. man files, that
+# dnf likes to bring in.
+#
+RUN microdnf upgrade -y && \
+  microdnf clean all && \
+  rm -rf /var/cache/yum \
+           /var/cache/dnf \
+           /var/lib/rpm/__db* \
+           /var/log/dnf* \
+           /var/log/yum* \
+           /var/tmp/* \
+           /tmp/* \
+           /usr/share/doc/* \
+           /usr/share/man/* \
+           /usr/share/info/* \
+           /usr/lib/.build-id/* \
+           /usr/lib/locale/*
+
+USER 998
 
 COPY --from=builder /hawtio-operator/hawtio-operator /usr/local/bin/hawtio-operator
 
