@@ -1,6 +1,6 @@
 module github.com/hawtio/hawtio-operator
 
-go 1.26.7
+go 1.27.4
 
 require sigs.k8s.io/controller-runtime v0.25.3
 
